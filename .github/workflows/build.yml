@@ -1,0 +1,22 @@
+name: macOS build
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test countdown
+        run: swift test
+      - name: Build app
+        run: bash scripts/build.sh
+      - name: Verify signature
+        run: codesign --verify --strict dist/QuickFocus.app
+      - name: Archive app
+        run: ditto -c -k --keepParent dist/QuickFocus.app dist/QuickFocus.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: QuickFocus-macOS
+          path: dist/QuickFocus.zip
