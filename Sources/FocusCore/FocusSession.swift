@@ -6,10 +6,15 @@ public struct FocusSession: Equatable {
     public let deadline: Date
 
     public init?(task: String, minutes: Int, now: Date = Date()) {
+        guard (1...720).contains(minutes) else { return nil }
+        self.init(task: task, seconds: minutes * 60, now: now)
+    }
+
+    public init?(task: String, seconds: Int, now: Date = Date()) {
         let clean = task.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !clean.isEmpty, (1...720).contains(minutes) else { return nil }
+        guard !clean.isEmpty, (1...43_200).contains(seconds) else { return nil }
         self.task = clean
-        self.duration = Double(minutes * 60)
+        self.duration = Double(seconds)
         self.deadline = now.addingTimeInterval(duration)
     }
 

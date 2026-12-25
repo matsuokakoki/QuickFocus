@@ -3,7 +3,7 @@ import SwiftUI
 import ServiceManagement
 import FocusCore
 
-enum PanelMode: Equatable { case hidden, peek, setup, running, finished }
+enum PanelMode: Equatable { case hidden, peek, setup, editing, running, finished }
 
 // A fixed transparent window lets the circle expand around the physical
 // display corner without macOS moving an off-screen window back inside.
@@ -13,7 +13,7 @@ struct CornerGeometry {
     let radius: CGFloat
     let center: CGPoint // Measured from the screen's bottom-left corner.
 
-    init(_ mode: PanelMode) {
+    init(_ mode: PanelMode, expanded: Bool = false) {
         switch mode {
         case .hidden:
             radius = 1
@@ -21,12 +21,12 @@ struct CornerGeometry {
         case .peek:
             radius = 91
             center = .zero
-        case .setup:
+        case .setup, .editing:
             radius = 234
             center = CGPoint(x: 80, y: 78)
         case .running, .finished:
-            radius = 186
-            center = CGPoint(x: 51, y: 48)
+            radius = expanded ? 186 : 104
+            center = expanded ? CGPoint(x: 51, y: 48) : CGPoint(x: 26, y: 20)
         }
     }
 
@@ -35,7 +35,8 @@ struct CornerGeometry {
     }
 
     func contains(_ point: CGPoint, extra: CGFloat = 0) -> Bool {
-        hypot(point.x - center.x, point.y - center.y) <= radius + extra
+        guard point.x >= 0, point.y >= 0, point.x <= Self.side, point.y <= Self.side else { return false }
+        return hypot(point.x - center.x, point.y - center.y) <= radius + extra
     }
 }
 
@@ -46,6 +47,9 @@ final class FocusModel: ObservableObject {
         ? UserDefaults.standard.integer(forKey: "minutes") : 25)
     @Published var remaining = 0
     @Published var progress = 0.0
+    @Published var expanded = false
+    @Published var paused = false
+    var isForm: Bool { mode == .setup || mode == .editing }
     var session: FocusSession?
 
     var isValid: Bool {
@@ -94,8 +98,8 @@ struct MinuteWheel: View {
                         if direction == .up { model.stepMinutes(by: -1) }
                         if direction == .down { model.stepMinutes(by: 1) }
                     }
-                    .accessibilityLabel("集中時間（分）")
-                Text("分")
+                    .accessibilityLabel("Focus duration in minutes")
+                Text("min")
                     .font(.system(size: 13, weight: .medium))
                     .foregroundStyle(Color.secondary)
                     .offset(x: 51, y: 8)
@@ -103,7 +107,7 @@ struct MinuteWheel: View {
             wheelNumber(model.selectedMinutes + 1)
         }
         .frame(width: 132, height: 104)
-        .accessibilityHint("分数は直接入力するか、上下にスクロールして変更")
+        .accessibilityHint("Type a number or scroll to change the duration")
     }
 
     private func wheelNumber(_ value: Int) -> some View {
@@ -119,7 +123,7 @@ struct MinuteWheel: View {
         }
         .buttonStyle(.plain)
         .disabled(!(1...720).contains(value))
-        .accessibilityLabel(value < model.selectedMinutes ? "1分減らす" : "1分増やす")
+        .accessibilityLabel(value < model.selectedMinutes ? "Decrease by one minute" : "Increase by one minute")
     }
 }
 
@@ -128,16 +132,20 @@ struct PanelContent: View {
     var onOpen: () -> Void
     var onStart: () -> Void
     var onStop: () -> Void
+    var onPause: () -> Void
+    var onEdit: () -> Void
+    var onCancel: () -> Void
     @FocusState private var taskFocused: Bool
 
-    private var geometry: CornerGeometry { CornerGeometry(model.mode) }
+    private var geometry: CornerGeometry { CornerGeometry(model.mode, expanded: model.expanded) }
 
     var body: some View {
         ZStack(alignment: .topLeading) {
             circleSurface
                 .frame(width: geometry.radius * 2, height: geometry.radius * 2)
                 .position(geometry.viewCenter)
-                .animation(.spring(response: 0.38, dampingFraction: 0.85), value: model.mode)
+                .animation(.spring(response: 0.38, dampingFraction: 0.85), value: geometry.radius)
+                .animation(.spring(response: 0.38, dampingFraction: 0.85), value: geometry.center)
 
             switch model.mode {
             case .hidden:
@@ -155,39 +163,55 @@ struct PanelContent: View {
                 }
                 .buttonStyle(.plain)
                 .position(x: 45.5, y: CornerGeometry.side - 45.5)
-                .accessibilityLabel("集中タイマーを開く")
+                .accessibilityLabel("Open focus timer")
                 .transition(.opacity)
-            case .setup:
+            case .setup, .editing:
                 setupContent
                     .transition(.opacity)
             case .running, .finished:
-                runningContent
-                    .transition(.opacity)
+                if model.expanded {
+                    runningContent.transition(.opacity)
+                } else {
+                    compactContent.transition(.opacity)
+                }
             }
         }
         .frame(width: CornerGeometry.side, height: CornerGeometry.side)
         .clipped()
         .animation(.easeInOut(duration: 0.18), value: model.mode)
-        .onExitCommand { onStop() }
+        .animation(.easeInOut(duration: 0.18), value: model.expanded)
+        .onExitCommand { if model.isForm { onCancel() } }
+    }
+
+    private var isCompact: Bool {
+        (model.mode == .running || model.mode == .finished) && !model.expanded
     }
 
     private var circleSurface: some View {
         ZStack {
-            Circle().fill(.regularMaterial)
+            // System blur with a very thin, translucent glass treatment.
+            Circle().fill(.ultraThinMaterial)
+                .opacity(isCompact ? 0.57 : 0.86)
             if model.mode == .finished {
-                Circle().fill(Color(red: 0.82, green: 0.12, blue: 0.19).opacity(0.94))
+                Circle().fill(Color(red: 0.89, green: 0.12, blue: 0.21)
+                    .opacity(isCompact ? 0.48 : 0.72))
             } else {
-                Circle().fill(Color.primary.opacity(0.035))
+                Circle().fill(Color.primary.opacity(isCompact ? 0.018 : 0.045))
             }
-            Circle().strokeBorder(Color.primary.opacity(0.10), lineWidth: 1)
+            Circle().strokeBorder(
+                LinearGradient(colors: [
+                    Color.white.opacity(0.48),
+                    Color.white.opacity(0.05),
+                    Color.primary.opacity(0.12)
+                ], startPoint: .topLeading, endPoint: .bottomTrailing), lineWidth: 0.8)
         }
-        .shadow(color: .black.opacity(0.14), radius: 14, x: 0, y: 3)
+        .shadow(color: .black.opacity(isCompact ? 0.065 : 0.12), radius: isCompact ? 5 : 12, x: 0, y: 2)
         .allowsHitTesting(false)
     }
 
     private var setupContent: some View {
         ZStack(alignment: .topLeading) {
-            Button(action: onStop) {
+            Button(action: onCancel) {
                 Image(systemName: "xmark")
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(.secondary)
@@ -196,24 +220,30 @@ struct PanelContent: View {
             }
             .buttonStyle(.plain)
             .position(x: 207, y: 115)
-            .accessibilityLabel("閉じる")
+            .accessibilityLabel("Close")
 
-            TextField("何に集中する？", text: $model.task)
+            Text("For the next")
+                .font(.system(size: 13, weight: .regular))
+                .foregroundStyle(.secondary)
+                .position(x: 125, y: 120)
+
+            MinuteWheel(model: model, onStart: onStart)
+                .position(x: 125, y: 185)
+
+            TextField("What to do", text: $model.task)
                 .textFieldStyle(.plain)
                 .font(.system(size: 19, weight: .medium))
                 .multilineTextAlignment(.center)
                 .focused($taskFocused)
                 .frame(width: 198)
                 .onSubmit { if model.isValid { onStart() } }
-                .position(x: 125, y: 152)
-
-            MinuteWheel(model: model, onStart: onStart)
-                .position(x: 125, y: 223)
+                .position(x: 125, y: 253)
 
             Button(action: onStart) {
                 HStack(spacing: 7) {
                     Image(systemName: "play.fill").font(.system(size: 11, weight: .semibold))
-                    Text("開始").font(.system(size: 14, weight: .medium))
+                    Text(model.mode == .editing ? "Resume" : "Start")
+                        .font(.system(size: 14, weight: .medium))
                 }
                 .frame(width: 116, height: 34)
                 .background(Color.primary.opacity(0.11), in: Capsule())
@@ -223,14 +253,41 @@ struct PanelContent: View {
             .opacity(model.isValid ? 1 : 0.40)
             .disabled(!model.isValid)
             .position(x: 125, y: 301)
-            .accessibilityLabel("集中タイマーを開始")
+            .accessibilityLabel(model.mode == .editing ? "Resume focus timer" : "Start focus timer")
         }
         .frame(width: CornerGeometry.side, height: CornerGeometry.side)
         .onAppear {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
-                if model.mode == .setup { taskFocused = true }
+                if model.isForm { taskFocused = true }
             }
         }
+    }
+
+    private var compactContent: some View {
+        ZStack(alignment: .topLeading) {
+            HStack(spacing: 3) {
+                if model.paused && model.mode != .finished {
+                    Image(systemName: "pause.fill").font(.system(size: 8, weight: .semibold))
+                }
+                Text(FocusSession.displayTime(model.remaining))
+                    .font(.system(size: 23, weight: .medium, design: .rounded))
+                    .monospacedDigit()
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.60)
+            }
+            .frame(width: 105)
+            .position(x: 59, y: 299)
+            .accessibilityLabel("\(model.remaining) seconds remaining")
+
+            Text(model.task)
+                .font(.system(size: 10, weight: .medium))
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .frame(width: 108)
+                .position(x: 59, y: 327)
+        }
+        .frame(width: CornerGeometry.side, height: CornerGeometry.side)
+        .foregroundStyle(Color.primary)
     }
 
     private var runningContent: some View {
@@ -242,7 +299,7 @@ struct PanelContent: View {
                 .minimumScaleFactor(0.65)
                 .frame(width: 190)
                 .position(x: 109, y: 183)
-                .accessibilityLabel("残り \(model.remaining) 秒")
+                .accessibilityLabel("\(model.remaining) seconds remaining")
 
             Text(model.task)
                 .font(.system(size: 14, weight: .medium))
@@ -252,23 +309,41 @@ struct PanelContent: View {
                 .position(x: 109, y: 226)
 
             if model.mode == .finished {
-                Text("時間切れ")
+                Text("Time's up")
                     .font(.system(size: 11, weight: .medium))
                     .position(x: 109, y: 253)
+                controlButton("checkmark", label: "Done", action: onStop)
+                    .position(x: 109, y: 294)
+            } else {
+                if model.paused {
+                    Text("Paused")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .position(x: 109, y: 253)
+                }
+                HStack(spacing: 11) {
+                    controlButton(model.paused ? "play.fill" : "pause.fill",
+                                  label: model.paused ? "Resume" : "Pause", action: onPause)
+                    controlButton("pencil", label: "Edit", action: onEdit)
+                    controlButton("stop.fill", label: "End", action: onStop)
+                }
+                .position(x: 109, y: 294)
             }
-
-            Button(action: onStop) {
-                Image(systemName: model.mode == .finished ? "checkmark" : "stop.fill")
-                    .font(.system(size: 13, weight: .semibold))
-                    .frame(width: 38, height: 38)
-                    .background(Color.primary.opacity(0.12), in: Circle())
-            }
-            .buttonStyle(.plain)
-            .position(x: 109, y: 294)
-            .accessibilityLabel(model.mode == .finished ? "完了" : "停止")
         }
         .frame(width: CornerGeometry.side, height: CornerGeometry.side)
-        .foregroundStyle(model.mode == .finished ? Color.white : Color.primary)
+        .foregroundStyle(Color.primary)
+    }
+
+    private func controlButton(_ icon: String, label: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: icon)
+                .font(.system(size: 13, weight: .semibold))
+                .frame(width: 38, height: 38)
+                .background(Color.primary.opacity(0.10), in: Circle())
+        }
+        .buttonStyle(.plain)
+        .help(label)
+        .accessibilityLabel(label)
     }
 }
 
@@ -283,6 +358,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem!
     private var loginItem: NSMenuItem!
     private var scrollAccumulator: CGFloat = 0
+    private var holdCompactUntilExit = false
+    private var previousMinutes = ""
+    private var initialEditMinutes = 0
+    private var wasPausedBeforeEdit = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
@@ -305,7 +384,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             model: model,
             onOpen: { [weak self] in self?.openSetup() },
             onStart: { [weak self] in self?.start() },
-            onStop: { [weak self] in self?.stop() }
+            onStop: { [weak self] in self?.stop() },
+            onPause: { [weak self] in self?.togglePause() },
+            onEdit: { [weak self] in self?.edit() },
+            onCancel: { [weak self] in self?.cancelForm() }
         ))
         panel.onWheel = { [weak self] event in self?.handleWheel(event) ?? false }
         createMenu()
@@ -317,12 +399,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         statusItem.button?.image = NSImage(systemSymbolName: "timer", accessibilityDescription: "QuickFocus")
         let menu = NSMenu()
-        menu.addItem(withTitle: "タイマーを開く", action: #selector(openFromMenu), keyEquivalent: "")
-        menu.addItem(withTitle: "停止 / 閉じる", action: #selector(stop), keyEquivalent: "")
+        menu.addItem(withTitle: "Open Timer", action: #selector(openFromMenu), keyEquivalent: "")
+        menu.addItem(withTitle: "End / Close", action: #selector(stop), keyEquivalent: "")
         menu.addItem(.separator())
-        loginItem = menu.addItem(withTitle: "ログイン時に起動", action: #selector(toggleLoginItem), keyEquivalent: "")
+        loginItem = menu.addItem(withTitle: "Launch at Login", action: #selector(toggleLoginItem), keyEquivalent: "")
         menu.addItem(.separator())
-        menu.addItem(withTitle: "QuickFocusを終了", action: #selector(quit), keyEquivalent: "q")
+        menu.addItem(withTitle: "Quit QuickFocus", action: #selector(quit), keyEquivalent: "q")
         menu.items.forEach { $0.target = self }
         statusItem.menu = menu
         updateLoginItem()
@@ -330,7 +412,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func openFromMenu() {
         if model.mode == .running || model.mode == .finished {
+            model.expanded = true
+            lastNearPanel = Date().addingTimeInterval(2)
+            holdCompactUntilExit = false
             panel.orderFrontRegardless()
+        } else if model.mode == .editing || model.mode == .setup {
+            panel.makeKeyAndOrderFront(nil)
         } else {
             activeScreen = screenAtMouse() ?? NSScreen.main
             openSetup()
@@ -346,7 +433,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         } catch {
             let alert = NSAlert()
-            alert.messageText = "ログイン項目を変更できませんでした"
+            alert.messageText = "Could not update login item"
             alert.informativeText = error.localizedDescription
             alert.runModal()
         }
@@ -389,10 +476,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func handleWheel(_ event: NSEvent) -> Bool {
-        guard model.mode == .setup else { return false }
+        guard model.isForm else { return false }
         // Match the minute wheel's visible 132×104 pt SwiftUI area.
         let point = event.locationInWindow
-        let wheel = CGRect(x: 59, y: CornerGeometry.side - 275, width: 132, height: 104)
+        let wheel = CGRect(x: 59, y: CornerGeometry.side - 237, width: 132, height: 104)
         guard wheel.contains(point) else { return false }
         if event.hasPreciseScrollingDeltas {
             scrollAccumulator += event.scrollingDeltaY
@@ -418,7 +505,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             panel.orderFrontRegardless()
         }
         model.mode = mode
-        panel.ignoresMouseEvents = !CornerGeometry(mode).contains(localMouse())
+        panel.ignoresMouseEvents = !CornerGeometry(mode, expanded: model.expanded).contains(localMouse())
         if wasHidden {
             NSAnimationContext.runAnimationGroup { context in
                 context.duration = 0.16
@@ -435,19 +522,73 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func start() {
-        guard let minutes = Int(model.minutes),
-              let session = FocusSession(task: model.task, minutes: minutes) else { return }
+        guard model.isValid, let minutes = Int(model.minutes) else { return }
+        let isEdit = model.mode == .editing
+        let seconds = isEdit && minutes == initialEditMinutes ? model.remaining : minutes * 60
+        guard let session = FocusSession(task: model.task, seconds: seconds) else { return }
         UserDefaults.standard.set(minutes, forKey: "minutes")
         model.task = session.task
         model.session = session
         model.remaining = session.remaining(at: Date())
         model.progress = 0
+        model.paused = false
+        model.expanded = false
+        holdCompactUntilExit = true
+        show(.running)
+        panel.resignKey()
+    }
+
+    private func pauseCountdown() {
+        guard !model.paused, let session = model.session else { return }
+        model.remaining = session.remaining(at: Date())
+        if model.remaining == 0 {
+            show(.finished)
+            return
+        }
+        model.paused = true
+    }
+
+    private func resumeCountdown() {
+        guard model.paused,
+              let session = FocusSession(task: model.task, seconds: model.remaining) else { return }
+        model.session = session
+        model.paused = false
+    }
+
+    private func togglePause() {
+        guard model.mode == .running else { return }
+        if model.paused { resumeCountdown() } else { pauseCountdown() }
+    }
+
+    private func edit() {
+        guard model.mode == .running else { return }
+        wasPausedBeforeEdit = model.paused
+        pauseCountdown()
+        guard model.mode == .running, model.remaining > 0 else { return }
+        previousMinutes = model.minutes
+        initialEditMinutes = max(1, (model.remaining + 59) / 60)
+        model.minutes = String(initialEditMinutes)
+        scrollAccumulator = 0
+        show(.editing)
+        panel.makeKeyAndOrderFront(nil)
+    }
+
+    private func cancelForm() {
+        guard model.mode == .editing else { stop(); return }
+        model.task = model.session?.task ?? model.task
+        model.minutes = previousMinutes
+        if !wasPausedBeforeEdit { resumeCountdown() }
+        model.expanded = true
+        lastNearPanel = Date()
         show(.running)
         panel.resignKey()
     }
 
     @objc private func stop() {
         model.session = nil
+        model.paused = false
+        model.expanded = false
+        holdCompactUntilExit = false
         scrollAccumulator = 0
         model.task = ""
         model.mode = .hidden
@@ -466,10 +607,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             activeScreen = NSScreen.main
         }
         if model.mode == .running || model.mode == .finished {
-            if let session = model.session {
-                model.remaining = session.remaining(at: now)
-                model.progress = session.progress(at: now)
-                if model.remaining == 0 && model.mode != .finished { show(.finished) }
+            if model.mode == .running && !model.paused, let session = model.session {
+                let remaining = session.remaining(at: now)
+                if model.remaining != remaining { model.remaining = remaining }
+                if remaining == 0 {
+                    model.paused = false
+                    show(.finished)
+                }
+            }
+            let mouse = localMouse()
+            if holdCompactUntilExit {
+                if !CornerGeometry(model.mode).contains(mouse, extra: 10) {
+                    holdCompactUntilExit = false
+                }
+            } else if model.expanded {
+                if CornerGeometry(model.mode, expanded: true).contains(mouse, extra: 12) {
+                    lastNearPanel = now
+                } else if now.timeIntervalSince(lastNearPanel) > 0.36 {
+                    model.expanded = false
+                }
+            } else if CornerGeometry(model.mode).contains(mouse) {
+                lastNearPanel = now
+                model.expanded = true
             }
         } else if model.mode == .hidden {
             if let corner, !needsCornerExit {
@@ -496,7 +655,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let desired = cornerFrame()
             if panel.frame != desired { panel.setFrame(desired, display: true) }
             // Transparent portions of the window must not block other apps.
-            let inside = CornerGeometry(model.mode).contains(localMouse())
+            let inside = CornerGeometry(model.mode, expanded: model.expanded).contains(localMouse())
             panel.ignoresMouseEvents = !inside
         }
     }
