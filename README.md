@@ -2,7 +2,7 @@
 
 ## 紹介動画
 
-https://github.com/user-attachments/assets/4efefcc8-0a81-49d4-9c02-7578c7a6764a
+https://github.com/user-attachments/assets/21d816cd-a101-402c-9583-989d890936ca
 
 Macの左下から使う、シンプルな集中タイマー。タスクを1つ書き、分数を指定して開始するだけ。
 
